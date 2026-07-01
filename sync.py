@@ -39,6 +39,7 @@ import logging
 import sys
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -354,10 +355,8 @@ def _save_inspect_cache(artist: str, title: str, results: list[dict]) -> None:
     INSPECT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
     store: dict = {}
     if INSPECT_CACHE_FILE.exists():
-        try:
+        with suppress(json.JSONDecodeError, KeyError):
             store = json.loads(INSPECT_CACHE_FILE.read_text())
-        except (json.JSONDecodeError, KeyError):
-            pass
     store[f"{artist}|{title}"] = {"timestamp": time.time(), "results": results}
     INSPECT_CACHE_FILE.write_text(json.dumps(store, indent=2))
 
