@@ -531,6 +531,7 @@ def cmd_sync(args) -> None:
     counts = dict.fromkeys(ARROW, 0)
     unmatched: list[tuple[str, str]] = []
     log_lines: list[str] = []
+    lfm_added: set[tuple[str, str]] = set()
     plex_meta: list[dict] = list(getattr(plex_client, "_metadata", []))
     _CHECKPOINT = 50  # write Plex cache after every N applied Plex changes
     _checkpoint_counter = 0
@@ -582,6 +583,7 @@ def cmd_sync(args) -> None:
                 r["warn"] = "LASTFM_SESSION_KEY not set, cannot write to Last.fm"
             else:
                 lfm_client.love(artist, title)
+                r["lfm_loved"] = True
         return r
 
     workers = PLEX_APPLY_WORKERS if apply else 1
@@ -597,6 +599,8 @@ def cmd_sync(args) -> None:
                     log_lines.append(f"    WARNING: {r['warn']}")
                 if r.get("unmatched"):
                     unmatched.append(key)
+                if r.get("lfm_loved"):
+                    lfm_added.add(key)
                 if "added" in r:
                     plex_loved.add(r["added"])
                     plex_meta.append(r["meta"])
@@ -617,8 +621,7 @@ def cmd_sync(args) -> None:
     if apply:
         LASTFM_CACHE_FILE.unlink(missing_ok=True)
         _save_plex_cache(plex_loved, plex_meta)
-        added_to_lfm = {key for action, key in actions if action == "add_lfm" and direction != "to-plex"}
-        new_state = lfm_loved | added_to_lfm
+        new_state = lfm_loved | lfm_added
         _save_state(new_state)
 
     # Build sorted Plex metadata list for the log
