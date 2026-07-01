@@ -26,4 +26,5 @@ testpaths = ["tests"]
 markers = [
     "unit: pure logic, no I/O or network",
     "integration: full command flows with mocked external dependencies",
+    "e2e: full CLI flows through main() with mocked external dependencies",
 ]
