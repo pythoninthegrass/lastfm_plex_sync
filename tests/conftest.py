@@ -37,21 +37,24 @@ def mock_track():
 
 @pytest.fixture
 def tmp_state(tmp_path, monkeypatch):
-    """Redirect STATE_FILE and TOKEN_CACHE into a temp directory."""
+    """Redirect STATE_FILE, TOKEN_CACHE, and cache files into a temp directory."""
     state = tmp_path / "state.json"
     token = tmp_path / "plex_token"
     monkeypatch.setattr(sync, "STATE_FILE", state)
     monkeypatch.setattr(sync, "TOKEN_CACHE", token)
+    monkeypatch.setattr(sync, "LASTFM_CACHE_FILE", tmp_path / "lastfm_cache.json")
+    monkeypatch.setattr(sync, "PLEX_CACHE_FILE", tmp_path / "plex_cache.json")
     return state, token
 
 
 @pytest.fixture
-def lastfm(monkeypatch):
+def lastfm(tmp_path, monkeypatch):
     """LastFm instance with a mocked HTTP client and test credentials."""
     monkeypatch.setattr(sync, "LASTFM_API_KEY", "test_api_key")
     monkeypatch.setattr(sync, "LASTFM_API_SECRET", "test_secret")
     monkeypatch.setattr(sync, "LASTFM_USERNAME", "testuser")
     monkeypatch.setattr(sync, "LASTFM_SESSION_KEY", "test_sk")
+    monkeypatch.setattr(sync, "LASTFM_CACHE_FILE", tmp_path / "lastfm_cache.json")
 
     lfm = sync.LastFm.__new__(sync.LastFm)
     lfm._client = MagicMock()
@@ -68,11 +71,12 @@ def plex_section():
 
 
 @pytest.fixture
-def plex_client(plex_section, monkeypatch):
+def plex_client(tmp_path, plex_section, monkeypatch):
     """Plex instance wrapping a mocked server and section."""
     monkeypatch.setattr(sync, "PLEX_MUSIC_SECTION", "Music")
     monkeypatch.setattr(sync, "PLEX_LOVED_THRESHOLD", 8.0)
     monkeypatch.setattr(sync, "PLEX_LOVED_RATING", 10.0)
+    monkeypatch.setattr(sync, "PLEX_CACHE_FILE", tmp_path / "plex_cache.json")
 
     mock_server = MagicMock()
     mock_server.library.section.return_value = plex_section

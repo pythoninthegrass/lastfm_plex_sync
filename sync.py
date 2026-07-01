@@ -63,6 +63,15 @@ PLEX_LOVED_THRESHOLD = config("PLEX_LOVED_THRESHOLD", default=8.0, cast=float)
 
 STATE_FILE = Path(config("STATE_FILE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "state.json")))
 TOKEN_CACHE = Path(config("TOKEN_CACHE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "plex_token")))
+LASTFM_CACHE_FILE = Path(
+    config("LASTFM_CACHE_FILE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "lastfm_cache.json"))
+)
+PLEX_CACHE_FILE = Path(config("PLEX_CACHE_FILE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "plex_cache.json")))
+INSPECT_CACHE_FILE = Path(
+    config("INSPECT_CACHE_FILE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "inspect_cache.json"))
+)
+LASTFM_CACHE_TTL = int(config("LASTFM_CACHE_TTL", default=3600))
+PLEX_CACHE_TTL = int(config("PLEX_CACHE_TTL", default=300))
 
 LASTFM_BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 LASTFM_PAGE_LIMIT = 200
@@ -117,8 +126,13 @@ class LastFm:
             raise RuntimeError(f"Last.fm error {data['error']}: {data.get('message')}")
         return data
 
-    def get_loved_tracks(self) -> set[tuple[str, str]]:
+    def get_loved_tracks(self, use_cache: bool = True) -> set[tuple[str, str]]:
         """Return set of (artist, title) keys for all loved tracks."""
+        if use_cache:
+            cached = _load_track_cache(LASTFM_CACHE_FILE, LASTFM_CACHE_TTL)
+            if cached is not None:
+                log.debug("Last.fm loved: %d tracks from cache", len(cached))
+                return cached
         if not LASTFM_USERNAME:
             raise RuntimeError("LASTFM_USERNAME is required")
         loved: set[tuple[str, str]] = set()
@@ -146,6 +160,8 @@ class LastFm:
             if page >= total_pages:
                 break
             page += 1
+        if use_cache:
+            _save_track_cache(LASTFM_CACHE_FILE, loved)
         return loved
 
     def love(self, artist: str, title: str) -> None:
@@ -157,17 +173,22 @@ class LastFm:
 
 def _plex_connect():
     """Return a connected PlexServer, using cached OAuth token or direct URL/token."""
+    import logging as _logging
     from plexapi.myplex import MyPlexAccount
     from plexapi.server import PlexServer
 
-    # Direct override (e.g. CI or LAN)
-    if PLEX_URL and PLEX_TOKEN:
-        log.debug("Connecting to Plex directly: %s", PLEX_URL)
-        return PlexServer(PLEX_URL, PLEX_TOKEN)
+    # Suppress plexapi's per-URL connection errors; it tries relay/LAN/direct in
+    # parallel and logs failures for every URL it can't reach before finding one.
+    _logging.getLogger("plexapi").setLevel(_logging.CRITICAL)
 
-    token = _load_plex_token()
+    token = PLEX_TOKEN or _load_plex_token()
     if not token:
         raise RuntimeError("No Plex token — run `sync.py login` first")
+
+    # PLEX_URL bypasses relay entirely — use whatever token is available
+    if PLEX_URL:
+        log.debug("Connecting to Plex directly: %s", PLEX_URL)
+        return PlexServer(PLEX_URL, token)
 
     account = MyPlexAccount(token=token)
     if PLEX_SERVER_NAME:
@@ -177,9 +198,19 @@ def _plex_connect():
     if not resources:
         raise RuntimeError("No Plex server found on this account")
     if len(resources) > 1:
-        names = [r.name for r in resources]
-        raise RuntimeError(f"Multiple servers found: {names}. Set PLEX_SERVER_NAME.")
-    return resources[0].connect()
+        print("Multiple Plex servers found:")
+        for i, r in enumerate(resources):
+            print(f"  [{i + 1}] {r.name}")
+        while True:
+            choice = input(f"Select server [1-{len(resources)}]: ").strip()
+            if choice.isdigit() and 1 <= int(choice) <= len(resources):
+                resource = resources[int(choice) - 1]
+                print(f"Tip: set PLEX_SERVER_NAME={resource.name!r} in .env to skip this prompt.")
+                break
+            print(f"  Enter a number between 1 and {len(resources)}.")
+    else:
+        resource = resources[0]
+    return resource.connect()
 
 
 def _load_plex_token() -> str:
@@ -200,8 +231,13 @@ class Plex:
         # map normalised (artist, title) -> Track object for write-back
         self._track_map: dict[tuple[str, str], object] = {}
 
-    def get_loved_tracks(self) -> set[tuple[str, str]]:
+    def get_loved_tracks(self, use_cache: bool = True) -> set[tuple[str, str]]:
         """Return set of (artist, title) keys for tracks with userRating >= threshold."""
+        if use_cache:
+            cached = _load_track_cache(PLEX_CACHE_FILE, PLEX_CACHE_TTL)
+            if cached is not None:
+                log.debug("Plex loved: %d tracks from cache", len(cached))
+                return cached
         loved: set[tuple[str, str]] = set()
         log.debug("Fetching all tracks from Plex section '%s'…", PLEX_MUSIC_SECTION)
         for track in self._section.searchTracks():
@@ -211,6 +247,8 @@ class Plex:
                 loved.add(key)
                 self._track_map[key] = track
         log.debug("Plex loved: %d tracks (rating >= %.1f)", len(loved), PLEX_LOVED_THRESHOLD)
+        if use_cache:
+            _save_track_cache(PLEX_CACHE_FILE, loved)
         return loved
 
     def find(self, artist: str, title: str):
@@ -238,6 +276,49 @@ def _load_state() -> set[tuple[str, str]]:
 def _save_state(loved: set[tuple[str, str]]) -> None:
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps({"loved": sorted(loved)}, indent=2))
+
+
+def _load_track_cache(path: Path, ttl: int) -> set[tuple[str, str]] | None:
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text())
+        if time.time() - data.get("timestamp", 0) < ttl:
+            return {tuple(t) for t in data["tracks"]}  # type: ignore[misc]
+    except (json.JSONDecodeError, KeyError):
+        pass
+    return None
+
+
+def _save_track_cache(path: Path, tracks: set[tuple[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"timestamp": time.time(), "tracks": sorted(tracks)}))
+
+
+def _load_inspect_cache(artist: str, title: str) -> list[dict] | None:
+    if not INSPECT_CACHE_FILE.exists():
+        return None
+    try:
+        store = json.loads(INSPECT_CACHE_FILE.read_text())
+        key = f"{artist}|{title}"
+        entry = store.get(key)
+        if entry and time.time() - entry.get("timestamp", 0) < PLEX_CACHE_TTL:
+            return entry["results"]
+    except (json.JSONDecodeError, KeyError):
+        pass
+    return None
+
+
+def _save_inspect_cache(artist: str, title: str, results: list[dict]) -> None:
+    INSPECT_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    store: dict = {}
+    if INSPECT_CACHE_FILE.exists():
+        try:
+            store = json.loads(INSPECT_CACHE_FILE.read_text())
+        except (json.JSONDecodeError, KeyError):
+            pass
+    store[f"{artist}|{title}"] = {"timestamp": time.time(), "results": results}
+    INSPECT_CACHE_FILE.write_text(json.dumps(store, indent=2))
 
 
 ARROW = {
@@ -300,38 +381,64 @@ def cmd_login(args) -> None:
 
 
 def cmd_inspect(args) -> None:
-    artist, title = args.artist, args.title
-    plex_server = _plex_connect()
-    section = plex_server.library.section(PLEX_MUSIC_SECTION)
-    results = section.searchTracks(title=title)
-    key = _norm(artist, title)
-    matches = [t for t in results if _norm(t.grandparentTitle, t.title) == key]
+    artist = " ".join(args.artist)
+    title = " ".join(args.track)
+    norm_artist, norm_title = _norm(artist, title)
+
+    cached = _load_inspect_cache(norm_artist, norm_title)
+    if cached is not None:
+        results = cached
+    else:
+        plex_server = _plex_connect()
+        section = plex_server.library.section(PLEX_MUSIC_SECTION)
+        raw = section.searchTracks(title__icontains=title)
+        results = [
+            {
+                "title": t.title,
+                "artist": t.grandparentTitle,
+                "album": t.parentTitle,
+                "userRating": t.userRating,
+                "ratingKey": t.ratingKey,
+            }
+            for t in raw
+        ]
+        _save_inspect_cache(norm_artist, norm_title, results)
+
+    key = (norm_artist, norm_title)
+    matches = [r for r in results if _norm(r["artist"], r["title"]) == key]
     if not matches:
-        print(f"No match found in Plex for: {artist!r} / {title!r}")
+        if results:
+            print(f"No exact match for {artist!r} / {title!r}. Plex returned {len(results)} title hit(s):")
+            for r in results:
+                loved = r["userRating"] is not None and r["userRating"] >= PLEX_LOVED_THRESHOLD
+                print(f"  {r['artist']!r} / {r['title']!r}  (userRating={r['userRating']!r}, loved={loved})")
+        else:
+            print(f"No match found in Plex for: {artist!r} / {title!r}")
         sys.exit(1)
-    for t in matches:
-        print(f"Title:       {t.title}")
-        print(f"Artist:      {t.grandparentTitle}")
-        print(f"Album:       {t.parentTitle}")
-        print(f"userRating:  {t.userRating!r}")
-        print(f"ratingKey:   {t.ratingKey}")
-        print(f"Loved (>={PLEX_LOVED_THRESHOLD}): {t.userRating is not None and t.userRating >= PLEX_LOVED_THRESHOLD}")
+    for r in matches:
+        print(f"Title:       {r['title']}")
+        print(f"Artist:      {r['artist']}")
+        print(f"Album:       {r['album']}")
+        print(f"userRating:  {r['userRating']!r}")
+        print(f"ratingKey:   {r['ratingKey']}")
+        print(f"Loved (>={PLEX_LOVED_THRESHOLD}): {r['userRating'] is not None and r['userRating'] >= PLEX_LOVED_THRESHOLD}")
 
 
 def cmd_sync(args) -> None:
     direction = args.direction  # "both", "to-plex", "to-lastfm"
     apply = args.apply
+    use_cache = not args.no_cache
 
     lfm_client = LastFm()
     plex_server = _plex_connect()
     plex_client = Plex(plex_server)
 
     print("Fetching Last.fm loved tracks…")
-    lfm_loved = lfm_client.get_loved_tracks()
+    lfm_loved = lfm_client.get_loved_tracks(use_cache=use_cache)
     print(f"  {len(lfm_loved)} loved on Last.fm")
 
     print("Fetching Plex loved tracks…")
-    plex_loved = plex_client.get_loved_tracks()
+    plex_loved = plex_client.get_loved_tracks(use_cache=use_cache)
     print(f"  {len(plex_loved)} loved on Plex")
 
     snapshot = _load_state()
@@ -397,6 +504,8 @@ def cmd_sync(args) -> None:
         print(f"  Unmatched (not in Plex): {len(unmatched)}")
 
     if apply:
+        for f in (LASTFM_CACHE_FILE, PLEX_CACHE_FILE):
+            f.unlink(missing_ok=True)
         # New snapshot = everything loved on Last.fm after sync.
         # Last.fm is authoritative, so its post-sync state is the source of truth.
         # Plex-originated additions (add_lfm) are now in Last.fm; removals from
@@ -421,13 +530,14 @@ def main() -> None:
     p_login.set_defaults(func=cmd_login)
 
     p_inspect = sub.add_parser("inspect", help="Print Plex track attributes for a known track")
-    p_inspect.add_argument("artist")
-    p_inspect.add_argument("title")
+    p_inspect.add_argument("--artist", nargs="+", required=True)
+    p_inspect.add_argument("--track", nargs="+", required=True)
     p_inspect.set_defaults(func=cmd_inspect)
 
     p_sync = sub.add_parser("sync", help="Sync loved tracks (dry-run by default)")
     p_sync.add_argument("--apply", action="store_true", help="Actually write changes")
     p_sync.add_argument("--direction", choices=["both", "to-plex", "to-lastfm"], default="both")
+    p_sync.add_argument("--no-cache", action="store_true", help="Bypass local cache; always fetch fresh")
     p_sync.add_argument("--verbose", action="store_true")
     p_sync.set_defaults(func=cmd_sync)
 

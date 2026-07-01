@@ -120,21 +120,21 @@ name = "lastfm-plex-sync"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "httpx" },
+    { name = "plexapi" },
     { name = "python-decouple" },
 ]
 
 [package.optional-dependencies]
 dev = [
-    { name = "httpx" },
-    { name = "plexapi" },
     { name = "pytest" },
     { name = "ruff" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27,<1.0" },
-    { name = "plexapi", marker = "extra == 'dev'", specifier = ">=4.15,<5.0" },
+    { name = "httpx", specifier = ">=0.27,<1.0" },
+    { name = "plexapi", specifier = ">=4.15,<5.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.1.1" },
     { name = "python-decouple", specifier = ">=3.8" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.15.20" },
