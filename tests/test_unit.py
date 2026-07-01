@@ -21,7 +21,7 @@ class TestNorm:
         assert sync._norm("  Björk  ", "  Jóga  ") == ("björk", "jóga")
 
     def test_already_lower(self):
-        assert sync._norm("radiohead", "creep") == ("radiohead", "creep")
+        assert sync._norm("radiohead", "true love waits") == ("radiohead", "true love waits")
 
     def test_unicode_casefold(self):
         # casefold is more aggressive than lower() for some Unicode characters
@@ -82,7 +82,7 @@ class TestSign:
 
 @pytest.mark.unit
 class TestMerge:
-    A = ("radiohead", "creep")
+    A = ("radiohead", "true love waits")
     B = ("bjork", "joga")
 
     def _actions(self, lfm, plex, snap) -> dict:
@@ -134,7 +134,7 @@ class TestState:
         assert sync._load_state() == set()
 
     def test_round_trip(self, tmp_state):
-        tracks = {("radiohead", "creep"), ("bjork", "joga")}
+        tracks = {("radiohead", "true love waits"), ("bjork", "joga")}
         sync._save_state(tracks)
         assert sync._load_state() == tracks
 
@@ -230,9 +230,9 @@ class TestLastFmCall:
 @pytest.mark.unit
 class TestLastFmGetLovedTracks:
     def test_single_page(self, lastfm, lfm_page):
-        lastfm._client.get.return_value = _http_ok(lfm_page([("Radiohead", "Creep"), ("Björk", "Jóga")]))
+        lastfm._client.get.return_value = _http_ok(lfm_page([("Radiohead", "True Love Waits"), ("Björk", "Jóga")]))
         result = lastfm.get_loved_tracks()
-        assert ("radiohead", "creep") in result
+        assert ("radiohead", "true love waits") in result
         assert ("björk", "jóga") in result
 
     def test_empty_response(self, lastfm, lfm_page):
@@ -253,7 +253,7 @@ class TestLastFmGetLovedTracks:
             "lovedtracks": {
                 "track": [
                     {"name": "", "artist": {"name": "Radiohead"}},
-                    {"name": "Creep", "artist": {"name": ""}},
+                    {"name": "True Love Waits", "artist": {"name": ""}},
                     {"name": "Joga", "artist": {"name": "Bjork"}},
                 ],
                 "@attr": {"totalPages": "1"},
@@ -273,15 +273,15 @@ class TestLastFmGetLovedTracks:
 class TestLastFmLoveUnlove:
     def test_love_calls_correct_method(self, lastfm):
         lastfm._client.post.return_value = _http_ok({})
-        lastfm.love("Radiohead", "Creep")
+        lastfm.love("Radiohead", "True Love Waits")
         _, kwargs = lastfm._client.post.call_args
         assert kwargs["data"]["method"] == "track.love"
         assert kwargs["data"]["artist"] == "Radiohead"
-        assert kwargs["data"]["track"] == "Creep"
+        assert kwargs["data"]["track"] == "True Love Waits"
 
     def test_unlove_calls_correct_method(self, lastfm):
         lastfm._client.post.return_value = _http_ok({})
-        lastfm.unlove("Radiohead", "Creep")
+        lastfm.unlove("Radiohead", "True Love Waits")
         _, kwargs = lastfm._client.post.call_args
         assert kwargs["data"]["method"] == "track.unlove"
 
@@ -289,49 +289,49 @@ class TestLastFmLoveUnlove:
 @pytest.mark.unit
 class TestPlexGetLovedTracks:
     def test_includes_track_at_threshold(self, plex_client, plex_section, mock_track):
-        plex_section.searchTracks.return_value = [mock_track("Radiohead", "Creep", rating=8.0)]
-        assert ("radiohead", "creep") in plex_client.get_loved_tracks()
+        plex_section.searchTracks.return_value = [mock_track("Radiohead", "True Love Waits", rating=8.0)]
+        assert ("radiohead", "true love waits") in plex_client.get_loved_tracks()
 
     def test_includes_track_above_threshold(self, plex_client, plex_section, mock_track):
-        plex_section.searchTracks.return_value = [mock_track("Radiohead", "Creep", rating=10.0)]
-        assert ("radiohead", "creep") in plex_client.get_loved_tracks()
+        plex_section.searchTracks.return_value = [mock_track("Radiohead", "True Love Waits", rating=10.0)]
+        assert ("radiohead", "true love waits") in plex_client.get_loved_tracks()
 
     def test_excludes_track_below_threshold(self, plex_client, plex_section, mock_track):
-        plex_section.searchTracks.return_value = [mock_track("Radiohead", "Creep", rating=5.0)]
+        plex_section.searchTracks.return_value = [mock_track("Radiohead", "True Love Waits", rating=5.0)]
         assert plex_client.get_loved_tracks() == set()
 
     def test_excludes_unrated_track(self, plex_client, plex_section, mock_track):
-        plex_section.searchTracks.return_value = [mock_track("Radiohead", "Creep", rating=None)]
+        plex_section.searchTracks.return_value = [mock_track("Radiohead", "True Love Waits", rating=None)]
         assert plex_client.get_loved_tracks() == set()
 
     def test_populates_track_map_for_later_find(self, plex_client, plex_section, mock_track):
-        t = mock_track("Radiohead", "Creep", rating=10.0)
+        t = mock_track("Radiohead", "True Love Waits", rating=10.0)
         plex_section.searchTracks.return_value = [t]
         plex_client.get_loved_tracks()
-        assert plex_client.find("Radiohead", "Creep") is t
+        assert plex_client.find("Radiohead", "True Love Waits") is t
 
 
 @pytest.mark.unit
 class TestPlexFind:
     def test_returns_from_cache_without_searching(self, plex_client, plex_section, mock_track):
-        t = mock_track("Radiohead", "Creep")
-        plex_client._track_map[("radiohead", "creep")] = t
-        assert plex_client.find("Radiohead", "Creep") is t
+        t = mock_track("Radiohead", "True Love Waits")
+        plex_client._track_map[("radiohead", "true love waits")] = t
+        assert plex_client.find("Radiohead", "True Love Waits") is t
         plex_section.searchTracks.assert_not_called()
 
     def test_searches_and_normalises_for_match(self, plex_client, plex_section, mock_track):
-        t = mock_track("Radiohead", "Creep")
+        t = mock_track("Radiohead", "True Love Waits")
         plex_section.searchTracks.return_value = [t]
-        assert plex_client.find("RADIOHEAD", "CREEP") is t
+        assert plex_client.find("RADIOHEAD", "TRUE LOVE WAITS") is t
 
     def test_returns_none_when_not_found(self, plex_client, plex_section):
         plex_section.searchTracks.return_value = []
         assert plex_client.find("Unknown", "Ghost") is None
 
     def test_ignores_title_match_with_wrong_artist(self, plex_client, plex_section, mock_track):
-        t = mock_track("Other Artist", "Creep")
+        t = mock_track("Other Artist", "True Love Waits")
         plex_section.searchTracks.return_value = [t]
-        assert plex_client.find("Radiohead", "Creep") is None
+        assert plex_client.find("Radiohead", "True Love Waits") is None
 
 
 @pytest.mark.unit

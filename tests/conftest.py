@@ -25,11 +25,13 @@ def lfm_page():
 def mock_track():
     """Factory: build a mock Plex Track with the given attributes."""
 
-    def _make(artist: str, title: str, rating: float | None = None) -> MagicMock:
+    def _make(artist: str, title: str, rating: float | None = None, album: str = "", track_number: int = 0) -> MagicMock:
         t = MagicMock()
         t.grandparentTitle = artist
         t.title = title
         t.userRating = rating
+        t.parentTitle = album
+        t.index = track_number
         return t
 
     return _make
@@ -44,6 +46,7 @@ def tmp_state(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "TOKEN_CACHE", token)
     monkeypatch.setattr(sync, "LASTFM_CACHE_FILE", tmp_path / "lastfm_cache.json")
     monkeypatch.setattr(sync, "PLEX_CACHE_FILE", tmp_path / "plex_cache.json")
+    monkeypatch.setattr(sync, "LOG_FILE", tmp_path / "sync.log")
     return state, token
 
 

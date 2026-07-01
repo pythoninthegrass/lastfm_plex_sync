@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 class TestCmdSyncDryRun:
     def test_no_writes_occur(self, sync_mocks, capsys):
         mock_lfm, mock_plex = sync_mocks
-        mock_lfm.get_loved_tracks.return_value = {("radiohead", "creep")}
+        mock_lfm.get_loved_tracks.return_value = {("radiohead", "true love waits")}
 
         sync.cmd_sync(sync_args())
 
@@ -22,22 +22,22 @@ class TestCmdSyncDryRun:
     def test_snapshot_not_written(self, sync_mocks, tmp_state):
         state_file, _ = tmp_state
         mock_lfm, _ = sync_mocks
-        mock_lfm.get_loved_tracks.return_value = {("radiohead", "creep")}
+        mock_lfm.get_loved_tracks.return_value = {("radiohead", "true love waits")}
 
         sync.cmd_sync(sync_args())
 
         assert not state_file.exists()
 
-    def test_reports_pending_actions(self, sync_mocks, capsys):
+    def test_reports_pending_actions(self, sync_mocks):
         mock_lfm, mock_plex = sync_mocks
-        mock_lfm.get_loved_tracks.return_value = {("radiohead", "creep")}
+        mock_lfm.get_loved_tracks.return_value = {("radiohead", "true love waits")}
         mock_plex.get_loved_tracks.return_value = {("bjork", "joga")}
 
         sync.cmd_sync(sync_args())
 
-        out = capsys.readouterr().out
-        assert "radiohead" in out
-        assert "bjork" in out
+        log_text = sync.LOG_FILE.read_text()
+        assert "radiohead" in log_text
+        assert "bjork" in log_text
 
 
 @pytest.mark.integration
@@ -48,7 +48,7 @@ class TestCmdSyncApplyBoth:
     def test_new_lfm_track_loved_on_plex(self, sync_mocks, mock_track):
         mock_lfm, mock_plex = sync_mocks
         t = mock_track("Radiohead", "Creep")
-        mock_lfm.get_loved_tracks.return_value = {("radiohead", "creep")}
+        mock_lfm.get_loved_tracks.return_value = {("radiohead", "true love waits")}
         mock_plex.find.return_value = t
 
         sync.cmd_sync(self._args())
@@ -68,7 +68,7 @@ class TestCmdSyncApplyBoth:
 
     def test_lfm_removal_unloves_plex(self, sync_mocks, mock_track):
         mock_lfm, mock_plex = sync_mocks
-        key = ("radiohead", "creep")
+        key = ("radiohead", "true love waits")
         sync._save_state({key})
         mock_lfm.get_loved_tracks.return_value = set()
         mock_plex.get_loved_tracks.return_value = {key}
@@ -82,7 +82,7 @@ class TestCmdSyncApplyBoth:
 
     def test_conflict_lfm_wins_re_loves_plex(self, sync_mocks, mock_track):
         mock_lfm, mock_plex = sync_mocks
-        key = ("radiohead", "creep")
+        key = ("radiohead", "true love waits")
         sync._save_state({key})
         mock_lfm.get_loved_tracks.return_value = {key}
         mock_plex.get_loved_tracks.return_value = set()
@@ -98,19 +98,19 @@ class TestCmdSyncApplyBoth:
     def test_snapshot_updated_to_lfm_state(self, sync_mocks, monkeypatch):
         monkeypatch.setattr(sync, "LASTFM_SESSION_KEY", "sk")
         mock_lfm, mock_plex = sync_mocks
-        loved = {("radiohead", "creep"), ("bjork", "joga")}
+        loved = {("radiohead", "true love waits"), ("bjork", "joga")}
         mock_lfm.get_loved_tracks.return_value = loved
         mock_plex.get_loved_tracks.return_value = loved
 
         sync.cmd_sync(self._args())
 
         state = sync._load_state()
-        assert ("radiohead", "creep") in state
+        assert ("radiohead", "true love waits") in state
         assert ("bjork", "joga") in state
 
     def test_idempotent_second_run(self, sync_mocks):
         mock_lfm, mock_plex = sync_mocks
-        loved = {("radiohead", "creep")}
+        loved = {("radiohead", "true love waits")}
         mock_lfm.get_loved_tracks.return_value = loved
         mock_plex.get_loved_tracks.return_value = loved
 
@@ -138,7 +138,7 @@ class TestCmdSyncDirection:
     def test_to_lastfm_skips_plex_writes(self, sync_mocks, monkeypatch):
         monkeypatch.setattr(sync, "LASTFM_SESSION_KEY", "sk")
         mock_lfm, mock_plex = sync_mocks
-        mock_lfm.get_loved_tracks.return_value = {("radiohead", "creep")}
+        mock_lfm.get_loved_tracks.return_value = {("radiohead", "true love waits")}
 
         sync.cmd_sync(sync_args(apply=True, direction="to-lastfm"))
 
@@ -147,29 +147,29 @@ class TestCmdSyncDirection:
 
 @pytest.mark.integration
 class TestCmdSyncEdgeCases:
-    def test_unmatched_plex_track_logs_warning(self, sync_mocks, capsys):
+    def test_unmatched_plex_track_logs_warning(self, sync_mocks):
         mock_lfm, mock_plex = sync_mocks
         mock_lfm.get_loved_tracks.return_value = {("unknown", "ghost")}
         mock_plex.find.return_value = None
 
         sync.cmd_sync(sync_args(apply=True))
 
-        assert "WARNING" in capsys.readouterr().out
+        assert "WARNING" in sync.LOG_FILE.read_text()
         mock_plex.set_loved.assert_not_called()
 
-    def test_add_lfm_warns_without_session_key(self, sync_mocks, monkeypatch, capsys):
+    def test_add_lfm_warns_without_session_key(self, sync_mocks, monkeypatch):
         monkeypatch.setattr(sync, "LASTFM_SESSION_KEY", "")
         mock_lfm, mock_plex = sync_mocks
         mock_plex.get_loved_tracks.return_value = {("bjork", "joga")}
 
         sync.cmd_sync(sync_args(apply=True))
 
-        assert "LASTFM_SESSION_KEY" in capsys.readouterr().out
+        assert "LASTFM_SESSION_KEY" in sync.LOG_FILE.read_text()
         mock_lfm.love.assert_not_called()
 
     def test_lfm_removal_skipped_when_track_absent_from_plex(self, sync_mocks):
         mock_lfm, mock_plex = sync_mocks
-        key = ("radiohead", "creep")
+        key = ("radiohead", "true love waits")
         sync._save_state({key})
         mock_lfm.get_loved_tracks.return_value = set()
         mock_plex.get_loved_tracks.return_value = {key}

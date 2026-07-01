@@ -6,6 +6,7 @@
 #     "httpx>=0.27,<1.0",
 #     "plexapi>=4.15,<5.0",
 #     "python-decouple>=3.8",
+#     "rich>=13.0,<15.0",
 # ]
 # [tool.uv]
 # exclude-newer = "2026-06-30T00:00:00Z"
@@ -71,7 +72,8 @@ INSPECT_CACHE_FILE = Path(
     config("INSPECT_CACHE_FILE", default=str(Path.home() / ".config" / "lastfm_plex_sync" / "inspect_cache.json"))
 )
 LASTFM_CACHE_TTL = int(config("LASTFM_CACHE_TTL", default=3600))
-PLEX_CACHE_TTL = int(config("PLEX_CACHE_TTL", default=300))
+PLEX_CACHE_TTL = int(config("PLEX_CACHE_TTL", default=600))
+LOG_FILE = Path("/tmp/lastfm_plex_sync.log")
 
 LASTFM_BASE_URL = "https://ws.audioscrobbler.com/2.0/"
 LASTFM_PAGE_LIMIT = 200
@@ -82,7 +84,7 @@ log = logging.getLogger("sync")
 
 def _norm(artist: str, title: str) -> tuple[str, str]:
     """Normalised match key — case-fold + strip, mirrors Rust COLLATE NOCASE."""
-    return artist.casefold().strip(), title.casefold().strip()
+    return (artist or "").casefold().strip(), (title or "").casefold().strip()
 
 
 def _sign(params: dict[str, str], secret: str) -> str:
@@ -230,25 +232,42 @@ class Plex:
         self._section = plex_server.library.section(PLEX_MUSIC_SECTION)
         # map normalised (artist, title) -> Track object for write-back
         self._track_map: dict[tuple[str, str], object] = {}
+        self._metadata: list[dict] = []
 
     def get_loved_tracks(self, use_cache: bool = True) -> set[tuple[str, str]]:
         """Return set of (artist, title) keys for tracks with userRating >= threshold."""
         if use_cache:
-            cached = _load_track_cache(PLEX_CACHE_FILE, PLEX_CACHE_TTL)
+            cached = _load_plex_cache()
             if cached is not None:
-                log.debug("Plex loved: %d tracks from cache", len(cached))
-                return cached
+                loved, self._metadata = cached
+                log.debug("Plex loved: %d tracks from cache", len(loved))
+                return loved
         loved: set[tuple[str, str]] = set()
-        log.debug("Fetching all tracks from Plex section '%s'…", PLEX_MUSIC_SECTION)
-        for track in self._section.searchTracks():
+        metadata: list[dict] = []
+        log.debug("Fetching loved tracks from Plex section '%s'…", PLEX_MUSIC_SECTION)
+        for track in self._section.searchTracks(userRating__gte=PLEX_LOVED_THRESHOLD):
             rating = track.userRating
             if rating is not None and rating >= PLEX_LOVED_THRESHOLD:
                 key = _norm(track.grandparentTitle, track.title)
                 loved.add(key)
                 self._track_map[key] = track
+                try:
+                    track_number = int(track.index)
+                except (TypeError, ValueError):
+                    track_number = 0
+                metadata.append(
+                    {
+                        "artist": track.grandparentTitle,
+                        "album": track.parentTitle,
+                        "track_number": track_number,
+                        "title": track.title,
+                        "rating": rating,
+                    }
+                )
+        self._metadata = metadata
         log.debug("Plex loved: %d tracks (rating >= %.1f)", len(loved), PLEX_LOVED_THRESHOLD)
         if use_cache:
-            _save_track_cache(PLEX_CACHE_FILE, loved)
+            _save_plex_cache(loved, metadata)
         return loved
 
     def find(self, artist: str, title: str):
@@ -293,6 +312,24 @@ def _load_track_cache(path: Path, ttl: int) -> set[tuple[str, str]] | None:
 def _save_track_cache(path: Path, tracks: set[tuple[str, str]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"timestamp": time.time(), "tracks": sorted(tracks)}))
+
+
+def _load_plex_cache() -> tuple[set[tuple[str, str]], list[dict]] | None:
+    if not PLEX_CACHE_FILE.exists():
+        return None
+    try:
+        data = json.loads(PLEX_CACHE_FILE.read_text())
+        if time.time() - data.get("timestamp", 0) < PLEX_CACHE_TTL:
+            tracks = {tuple(t) for t in data["tracks"]}  # type: ignore[misc]
+            return tracks, data.get("metadata", [])
+    except (json.JSONDecodeError, KeyError):
+        pass
+    return None
+
+
+def _save_plex_cache(tracks: set[tuple[str, str]], metadata: list[dict]) -> None:
+    PLEX_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PLEX_CACHE_FILE.write_text(json.dumps({"timestamp": time.time(), "tracks": sorted(tracks), "metadata": metadata}))
 
 
 def _load_inspect_cache(artist: str, title: str) -> list[dict] | None:
@@ -425,98 +462,189 @@ def cmd_inspect(args) -> None:
 
 
 def cmd_sync(args) -> None:
+    import datetime as _dt
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from rich.console import Console
+    from rich.progress import BarColumn, MofNCompleteColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+
     direction = args.direction  # "both", "to-plex", "to-lastfm"
     apply = args.apply
     use_cache = not args.no_cache
+
+    console = Console()
 
     lfm_client = LastFm()
     plex_server = _plex_connect()
     plex_client = Plex(plex_server)
 
-    print("Fetching Last.fm loved tracks…")
-    lfm_loved = lfm_client.get_loved_tracks(use_cache=use_cache)
-    print(f"  {len(lfm_loved)} loved on Last.fm")
+    # --- Fetch phase: parallel with per-source spinners ---
+    lfm_loved: set[tuple[str, str]] = set()
+    plex_loved: set[tuple[str, str]] = set()
 
-    print("Fetching Plex loved tracks…")
-    plex_loved = plex_client.get_loved_tracks(use_cache=use_cache)
-    print(f"  {len(plex_loved)} loved on Plex")
+    fetch_progress = Progress(
+        SpinnerColumn(finished_text="[green]✓[/green]"),
+        TextColumn("{task.description}"),
+        console=console,
+        transient=True,
+    )
+    lfm_task_id = fetch_progress.add_task("Fetching Last.fm loved tracks…", total=None)
+    plex_task_id = fetch_progress.add_task("Fetching Plex loved tracks…", total=None)
+
+    futures_map: dict = {}
+    with fetch_progress, ThreadPoolExecutor(max_workers=2) as pool:
+        futures_map[pool.submit(lfm_client.get_loved_tracks, use_cache)] = ("lfm", lfm_task_id)
+        futures_map[pool.submit(plex_client.get_loved_tracks, use_cache)] = ("plex", plex_task_id)
+
+        for fut in as_completed(futures_map):
+            source, task_id = futures_map[fut]
+            result = fut.result()
+            if source == "lfm":
+                lfm_loved = result
+                fetch_progress.update(task_id, description=f"Last.fm: {len(lfm_loved)} loved", completed=1, total=1)
+            else:
+                plex_loved = result
+                fetch_progress.update(task_id, description=f"Plex: {len(plex_loved)} loved", completed=1, total=1)
 
     snapshot = _load_state()
-    print(f"  {len(snapshot)} in last snapshot")
+    console.print(f"  Snapshot: {len(snapshot)} track(s) from last sync")
 
     actions = merge(lfm_loved, plex_loved, snapshot)
 
-    # Filter by direction
     plex_actions = {"add_plex", "remove_plex", "re_love_plex"}
     lfm_actions = {"add_lfm"}
 
+    actionable = [
+        (action, key)
+        for action, key in actions
+        if action != "no_change"
+        and not (
+            (action in plex_actions and direction == "to-lastfm")
+            or (action in lfm_actions and direction == "to-plex")
+        )
+    ]
+    skipped_no_change = sum(1 for action, _ in actions if action == "no_change")
+
     counts = dict.fromkeys(ARROW, 0)
-    unmatched = []
+    unmatched: list[tuple[str, str]] = []
+    log_lines: list[str] = []
+    plex_meta: list[dict] = list(getattr(plex_client, "_metadata", []))
+    _CHECKPOINT = 50  # write Plex cache after every N applied Plex changes
+    _checkpoint_counter = 0
 
-    for action, key in actions:
-        if action == "no_change":
-            counts["no_change"] += 1
-            continue
-        counts[action] = counts.get(action, 0) + 1
-        artist, title = key
-        label = ARROW.get(action, action)
+    # --- Apply phase: progress bar ---
+    apply_progress = Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(),
+        MofNCompleteColumn(),
+        TimeElapsedColumn(),
+        console=console,
+        transient=True,
+    )
+    apply_task_id = apply_progress.add_task(
+        "Applying changes…" if apply else "Calculating changes…",
+        total=max(len(actionable), 1),
+    )
 
-        skip = (action in plex_actions and direction == "to-lastfm") or (action in lfm_actions and direction == "to-plex")
+    try:
+        with apply_progress:
+            for action, key in actionable:
+                counts[action] = counts.get(action, 0) + 1
+                artist, title = key
+                label = ARROW.get(action, action)
 
-        if skip:
-            log.debug("SKIP (direction=%s)  %s  %r / %r", direction, label, artist, title)
-            continue
+                log_lines.append(f"  {label}  {artist!r} / {title!r}")
 
-        print(f"  {label}  {artist!r} / {title!r}")
+                if apply:
+                    if action in ("add_plex", "re_love_plex"):
+                        track = plex_client.find(artist, title)
+                        if track is None:
+                            log_lines.append("    WARNING: not found in Plex, skipping")
+                            unmatched.append((artist, title))
+                        else:
+                            plex_client.set_loved(track, True)
+                            plex_loved.add(key)
+                            plex_meta.append({
+                                "artist": track.grandparentTitle,
+                                "album": track.parentTitle or "",
+                                "track_number": track.index or 0,
+                                "title": track.title,
+                                "rating": PLEX_LOVED_RATING,
+                            })
+                            _checkpoint_counter += 1
+                            if _checkpoint_counter % _CHECKPOINT == 0:
+                                _save_plex_cache(plex_loved, plex_meta)
 
-        if not apply:
-            continue
+                    elif action == "remove_plex":
+                        track = plex_client.find(artist, title)
+                        if track is None:
+                            log.debug("Track not in Plex (already gone?): %r / %r", artist, title)
+                        else:
+                            plex_client.set_loved(track, False)
+                            plex_loved.discard(key)
+                            plex_meta = [m for m in plex_meta if _norm(m["artist"], m["title"]) != key]
+                            _checkpoint_counter += 1
+                            if _checkpoint_counter % _CHECKPOINT == 0:
+                                _save_plex_cache(plex_loved, plex_meta)
 
-        if action == "add_plex" or action == "re_love_plex":
-            track = plex_client.find(artist, title)
-            if track is None:
-                print("    WARNING: not found in Plex, skipping")
-                unmatched.append((artist, title))
-                continue
-            plex_client.set_loved(track, True)
+                    elif action == "add_lfm":
+                        if not LASTFM_SESSION_KEY:
+                            log_lines.append("    WARNING: LASTFM_SESSION_KEY not set, cannot write to Last.fm")
+                        else:
+                            lfm_client.love(artist, title)
 
-        elif action == "remove_plex":
-            track = plex_client.find(artist, title)
-            if track is None:
-                log.debug("Track not in Plex (already gone?): %r / %r", artist, title)
-                continue
-            plex_client.set_loved(track, False)
-
-        elif action == "add_lfm":
-            if not LASTFM_SESSION_KEY:
-                print("    WARNING: LASTFM_SESSION_KEY not set, cannot write to Last.fm")
-                continue
-            lfm_client.love(artist, title)
-
-    # Summary
-    print()
-    print("Summary:")
-    for k, label in ARROW.items():
-        if k != "no_change":
-            print(f"  {label}: {counts.get(k, 0)}")
-    print(f"  Unchanged: {counts['no_change']}")
-    if unmatched:
-        print(f"  Unmatched (not in Plex): {len(unmatched)}")
+                apply_progress.advance(apply_task_id)
+    finally:
+        if apply and _checkpoint_counter > 0:
+            _save_plex_cache(plex_loved, plex_meta)
 
     if apply:
-        for f in (LASTFM_CACHE_FILE, PLEX_CACHE_FILE):
-            f.unlink(missing_ok=True)
-        # New snapshot = everything loved on Last.fm after sync.
-        # Last.fm is authoritative, so its post-sync state is the source of truth.
-        # Plex-originated additions (add_lfm) are now in Last.fm; removals from
-        # either side have been propagated. Re-fetch would be ideal but expensive;
-        # instead project: start from lfm_loved, add anything we just loved on LFM.
+        LASTFM_CACHE_FILE.unlink(missing_ok=True)
+        _save_plex_cache(plex_loved, plex_meta)
         added_to_lfm = {key for action, key in actions if action == "add_lfm" and direction != "to-plex"}
         new_state = lfm_loved | added_to_lfm
         _save_state(new_state)
-        print(f"\nSnapshot updated → {STATE_FILE}")
+
+    # Build sorted Plex metadata list for the log
+    sorted_meta = sorted(
+        plex_meta,
+        key=lambda m: (m["artist"].casefold(), m["album"].casefold(), m["track_number"]),
+    )
+
+    # Write log (append)
+    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_FILE.open("a") as lf:
+        lf.write(f"\n=== {_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+        lf.write(f"direction={direction}  apply={apply}\n")
+
+        lf.write("\n--- Sync actions ---\n")
+        if log_lines:
+            lf.write("\n".join(log_lines) + "\n")
+        else:
+            lf.write("  (none)\n")
+
+        lf.write("\n--- Summary ---\n")
+        for k, lbl in ARROW.items():
+            if k != "no_change":
+                lf.write(f"  {lbl}: {counts.get(k, 0)}\n")
+        lf.write(f"  Unchanged: {skipped_no_change}\n")
+        if unmatched:
+            lf.write(f"  Unmatched (not in Plex): {len(unmatched)}\n")
+
+        lf.write(f"\n--- Plex loved tracks ({len(sorted_meta)}) ---\n")
+        for m in sorted_meta:
+            tn = f"{m['track_number']:02d}" if m["track_number"] else "??"
+            lf.write(f"  {m['artist']} / {m['album']} / {tn} - {m['title']}  [★{m['rating']}]\n")
+
+    # Rich summary
+    changes = sum(counts.values())
+    console.print()
+    console.print(f"  [bold]{changes}[/bold] change(s), [dim]{skipped_no_change}[/dim] unchanged")
+    if apply:
+        console.print(f"  Snapshot updated [cyan]→ {STATE_FILE}[/cyan]")
     else:
-        print("\n(Dry run — pass --apply to write changes)")
+        console.print("  [dim]Dry run — pass --apply to write changes[/dim]")
+    console.print(f"  Log [cyan]→ {LOG_FILE}[/cyan]")
 
 
 def main() -> None:
@@ -545,7 +673,14 @@ def main() -> None:
     if hasattr(args, "verbose") and args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    args.func(args)
+    try:
+        args.func(args)
+    except (Exception, KeyboardInterrupt) as e:
+        if isinstance(e, KeyboardInterrupt):
+            print("\nAborted.")
+        else:
+            print(f"ERROR: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
