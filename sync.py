@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -73,6 +74,7 @@ INSPECT_CACHE_FILE = Path(
 )
 LASTFM_CACHE_TTL = int(config("LASTFM_CACHE_TTL", default=3600))
 PLEX_CACHE_TTL = int(config("PLEX_CACHE_TTL", default=600))
+PLEX_APPLY_WORKERS = int(config("PLEX_APPLY_WORKERS", default=8))
 LOG_FILE = Path("/tmp/lastfm_plex_sync.log")
 
 LASTFM_BASE_URL = "https://ws.audioscrobbler.com/2.0/"
@@ -100,13 +102,15 @@ class LastFm:
 
         self._client = httpx.Client(timeout=30)
         self._last_call = 0.0
+        self._lock = threading.Lock()
 
     def _throttle(self) -> None:
-        gap = 1.0 / LASTFM_RATE_HZ
-        wait = gap - (time.monotonic() - self._last_call)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_call = time.monotonic()
+        with self._lock:
+            gap = 1.0 / LASTFM_RATE_HZ
+            wait = gap - (time.monotonic() - self._last_call)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_call = time.monotonic()
 
     def _call(self, method: str, params: dict, *, signed: bool = False, post: bool = False) -> dict:
         self._throttle()
@@ -546,53 +550,65 @@ def cmd_sync(args) -> None:
         total=max(len(actionable), 1),
     )
 
+    def _run_one(action_key: tuple) -> dict:
+        action, key = action_key
+        artist, title = key
+        label = ARROW.get(action, action)
+        r: dict = {"action": action, "key": key, "log": f"  {label}  {artist!r} / {title!r}"}
+        if not apply:
+            return r
+        if action in ("add_plex", "re_love_plex"):
+            track = plex_client.find(artist, title)
+            if track is None:
+                r["warn"] = "not found in Plex, skipping"
+                r["unmatched"] = True
+            else:
+                plex_client.set_loved(track, True)
+                r["added"] = key
+                r["meta"] = {
+                    "artist": track.grandparentTitle,
+                    "album": track.parentTitle or "",
+                    "track_number": track.index or 0,
+                    "title": track.title,
+                    "rating": PLEX_LOVED_RATING,
+                }
+        elif action == "remove_plex":
+            track = plex_client.find(artist, title)
+            if track is not None:
+                plex_client.set_loved(track, False)
+                r["removed"] = key
+        elif action == "add_lfm":
+            if not LASTFM_SESSION_KEY:
+                r["warn"] = "LASTFM_SESSION_KEY not set, cannot write to Last.fm"
+            else:
+                lfm_client.love(artist, title)
+        return r
+
+    workers = PLEX_APPLY_WORKERS if apply else 1
     try:
-        with apply_progress:
-            for action, key in actionable:
+        with apply_progress, ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_run_one, item): item for item in actionable}
+            for fut in as_completed(futures):
+                r = fut.result()
+                action, key = r["action"], r["key"]
                 counts[action] = counts.get(action, 0) + 1
-                artist, title = key
-                label = ARROW.get(action, action)
-
-                log_lines.append(f"  {label}  {artist!r} / {title!r}")
-
-                if apply:
-                    if action in ("add_plex", "re_love_plex"):
-                        track = plex_client.find(artist, title)
-                        if track is None:
-                            log_lines.append("    WARNING: not found in Plex, skipping")
-                            unmatched.append((artist, title))
-                        else:
-                            plex_client.set_loved(track, True)
-                            plex_loved.add(key)
-                            plex_meta.append({
-                                "artist": track.grandparentTitle,
-                                "album": track.parentTitle or "",
-                                "track_number": track.index or 0,
-                                "title": track.title,
-                                "rating": PLEX_LOVED_RATING,
-                            })
-                            _checkpoint_counter += 1
-                            if _checkpoint_counter % _CHECKPOINT == 0:
-                                _save_plex_cache(plex_loved, plex_meta)
-
-                    elif action == "remove_plex":
-                        track = plex_client.find(artist, title)
-                        if track is None:
-                            log.debug("Track not in Plex (already gone?): %r / %r", artist, title)
-                        else:
-                            plex_client.set_loved(track, False)
-                            plex_loved.discard(key)
-                            plex_meta = [m for m in plex_meta if _norm(m["artist"], m["title"]) != key]
-                            _checkpoint_counter += 1
-                            if _checkpoint_counter % _CHECKPOINT == 0:
-                                _save_plex_cache(plex_loved, plex_meta)
-
-                    elif action == "add_lfm":
-                        if not LASTFM_SESSION_KEY:
-                            log_lines.append("    WARNING: LASTFM_SESSION_KEY not set, cannot write to Last.fm")
-                        else:
-                            lfm_client.love(artist, title)
-
+                log_lines.append(r["log"])
+                if "warn" in r:
+                    log_lines.append(f"    WARNING: {r['warn']}")
+                if r.get("unmatched"):
+                    unmatched.append(key)
+                if "added" in r:
+                    plex_loved.add(r["added"])
+                    plex_meta.append(r["meta"])
+                    _checkpoint_counter += 1
+                    if _checkpoint_counter % _CHECKPOINT == 0:
+                        _save_plex_cache(plex_loved, plex_meta)
+                if "removed" in r:
+                    plex_loved.discard(r["removed"])
+                    plex_meta = [m for m in plex_meta if _norm(m["artist"], m["title"]) != r["removed"]]
+                    _checkpoint_counter += 1
+                    if _checkpoint_counter % _CHECKPOINT == 0:
+                        _save_plex_cache(plex_loved, plex_meta)
                 apply_progress.advance(apply_task_id)
     finally:
         if apply and _checkpoint_counter > 0:

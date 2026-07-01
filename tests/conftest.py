@@ -3,6 +3,7 @@
 
 import pytest
 import sync
+import threading
 from unittest.mock import MagicMock
 
 
@@ -62,6 +63,7 @@ def lastfm(tmp_path, monkeypatch):
     lfm = sync.LastFm.__new__(sync.LastFm)
     lfm._client = MagicMock()
     lfm._last_call = 0.0
+    lfm._lock = threading.Lock()
     return lfm
 
 
